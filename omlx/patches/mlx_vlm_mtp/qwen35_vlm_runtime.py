@@ -456,10 +456,13 @@ def _patch_inner_model_capture(q35_lang: Any) -> None:
     delegate, so this single wrap covers external prefill, chunked prefill
     and the seam decode steps.
 
-    Skips: image/recursive calls (``inputs_embeds``), MTP verify and other
-    capture forwards (any of ``capture_layer_ids`` / ``hidden_sink`` /
-    ``gdn_sink``), unknown extra positional call shapes, and hosts without
-    an MTP head (weakref unset). All real gating lives in
+    Image requests arrive as ``inputs_embeds`` with their token ids in
+    ``inputs`` and are captured like text.
+
+    Skips: nested calls (the outer call captures the whole chunk), MTP verify
+    and other capture forwards (any of ``capture_layer_ids`` /
+    ``hidden_sink`` / ``gdn_sink``), unknown extra positional call shapes,
+    and hosts without an MTP head (weakref unset). All real gating lives in
     ``prompt_priming.maybe_capture`` and fails safe to unprimed.
     """
     cls = q35_lang.Qwen3_5Model
@@ -471,12 +474,17 @@ def _patch_inner_model_capture(q35_lang: Any) -> None:
     def __call__(
         self, inputs, inputs_embeds=None, mask=None, cache=None, *args, **kwargs
     ):
-        out = original_call(
-            self, inputs, inputs_embeds, mask, cache, *args, **kwargs
-        )
+        # mlx-vlm re-enters Qwen3_5Model.__call__ for each row of a batch cache.
+        if prompt_priming._suppressed():
+            return original_call(
+                self, inputs, inputs_embeds, mask, cache, *args, **kwargs
+            )
+        with prompt_priming.suppress_capture():
+            out = original_call(
+                self, inputs, inputs_embeds, mask, cache, *args, **kwargs
+            )
         if (
-            inputs_embeds is None
-            and cache is not None
+            cache is not None
             and not args
             and kwargs.get("capture_layer_ids") is None
             and kwargs.get("hidden_sink") is None

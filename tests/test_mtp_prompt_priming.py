@@ -9,6 +9,7 @@ wiring is exercised by the real-model smoke test.
 """
 
 import threading
+import weakref
 from collections import OrderedDict
 from types import SimpleNamespace
 
@@ -17,9 +18,14 @@ import pytest
 mx = pytest.importorskip("mlx.core")
 
 from mlx_lm.models.cache import KVCache
+from mlx_vlm.models import cache as vlm_cache
+from mlx_vlm.models.qwen3_5 import language as vlm_qwen3_5
+from mlx_vlm.models.qwen3_5.config import TextConfig
 
 from omlx.patches.deepseek_v4.cache_extras import PoolingCache
 from omlx.patches.mlx_lm_mtp import prompt_priming
+from omlx.patches.mlx_vlm_mtp import qwen35_vlm_runtime
+from omlx.patches.qwen35_ssm_mask import apply_qwen35_ssm_mask_patch
 from omlx.prefill.packed import PackedBatch, PackedRow, PackedRows
 
 
@@ -95,11 +101,12 @@ def _kv_entries(mtp_cache):
     return out
 
 
-def _reference_head_cache(model, tokens, extra_tok=None):
+def _reference_head_cache(model, tokens, extra_tok=None, normed=None):
     """Fold the whole prompt through the head in one shot (oracle)."""
-    fresh = _make_cache(model)
-    logits, hidden = model(tokens[None, :], cache=fresh, return_hidden=True)
-    normed = model.model.norm(hidden)
+    if normed is None:
+        fresh = _make_cache(model)
+        logits, hidden = model(tokens[None, :], cache=fresh, return_hidden=True)
+        normed = model.model.norm(hidden)
     ref_cache = model.make_mtp_cache()
     pair_tokens = tokens[1:]
     pair_hidden = normed[:, :-1]
@@ -760,6 +767,67 @@ class TestBatchCacheAnchor:
         for (k, v), (rk, rv) in zip(_kv_entries(mtp_cache), _kv_entries(ref_cache)):
             assert mx.allclose(k, rk, rtol=1e-4, atol=1e-4)
             assert mx.allclose(v, rv, rtol=1e-4, atol=1e-4)
+
+
+def _make_vlm_inner(host):
+    """mlx-vlm's Qwen3_5Model with the priming capture wrap, feeding ``host``."""
+    apply_qwen35_ssm_mask_patch()
+    qwen35_vlm_runtime._patch_inner_model_capture(vlm_qwen3_5)
+    inner = vlm_qwen3_5.Qwen3_5Model(TextConfig.from_dict(TINY_CONFIG))
+    mx.eval(inner.parameters())
+    inner._omlx_mtp_prime_host = weakref.ref(host)
+    return inner
+
+
+def _make_vlm_cache(inner, batch):
+    if not batch:
+        return [
+            vlm_cache.ArraysCache(size=2) if layer.is_linear else vlm_cache.KVCache()
+            for layer in inner.layers
+        ]
+    return [
+        (
+            vlm_cache.ArraysCache(size=2, left_padding=[0])
+            if layer.is_linear
+            else vlm_cache.BatchKVCache.merge([vlm_cache.KVCache()])
+        )
+        for layer in inner.layers
+    ]
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["cache", "batch-cache"])
+def test_vlm_embeds_prefill_primes_end_to_end(strict_model, batch):
+    """Image requests reach the mlx-vlm inner model as inputs_embeds. On a
+    batch-engine cache it re-enters itself per row, and the outer call must
+    fold each chunk exactly once."""
+    host = strict_model
+    inner = _make_vlm_inner(host)
+    n = 9
+    tokens = _tokens(n, seed=40)
+    main_tok = _tokens(1, seed=41)
+    embeds = inner.embed_tokens(tokens[None, :])
+    cache = _make_vlm_cache(inner, batch)
+    for start, stop in ((0, 6), (6, 9)):
+        inner(
+            tokens[None, start:stop],
+            inputs_embeds=embeds[:, start:stop],
+            cache=cache,
+        )
+    assert prompt_priming.prime_ctx_stats(host) == n - 1
+
+    with prompt_priming.suppress_capture():
+        inner(main_tok[None, :], cache=cache)
+        normed = inner(tokens[None, :], cache=_make_vlm_cache(inner, False))
+    primed = prompt_priming.take_primed(host, cache, main_tok)
+    assert primed is not None
+    mtp_cache, hist_offset = primed
+    assert hist_offset == n
+
+    ref_cache = _reference_head_cache(host, tokens, extra_tok=main_tok, normed=normed)
+    mx.eval([c.state for c in mtp_cache])
+    for (k, v), (rk, rv) in zip(_kv_entries(mtp_cache), _kv_entries(ref_cache)):
+        assert mx.allclose(k, rk, rtol=1e-4, atol=1e-4)
+        assert mx.allclose(v, rv, rtol=1e-4, atol=1e-4)
 
 
 class TestHookFallthrough:

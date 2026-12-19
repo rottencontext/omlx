@@ -6065,7 +6065,7 @@ class Qwen4ExpModel(nn.Module):
                 hidden_states, target_verify=target_verify, write=write
             )
 
-        if inputs_embeds is None and gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
+        if gdn_sink is None and not _MTP_ONE_ROW_STEP.get():
             host_ref = getattr(self, "_omlx_mtp_prime_host", None)
             host = host_ref() if host_ref is not None else None
             if host is not None:
